@@ -1,0 +1,47 @@
+# OmniVoice (MLX)
+
+Engine id `omnivoice-mlx`. Runs OmniVoice on Apple MLX through `mlx-audio` and
+shares voices and profiles with the PyTorch `omnivoice` engine.
+
+- Availability: Apple Silicon only, `mlx_audio` importable (`pip install mlx-audio`).
+- Model: `OMNIVOICE_MLX_OMNIVOICE_MODEL` (default `mlx-community/OmniVoice-bf16`; a local snapshot path also works).
+  Distinct from `OMNIVOICE_MLX_AUDIO_MODEL`, which selects the Qwen3-TTS `mlx-audio` engine.
+- Batching: `generate_batch` uses mlx-audio native `Model.generate_batch`; mixed voices in one call.
+- One lock owns every model call. Reference tokens are cached in a 64-entry LRU keyed by (path, mtime, ref text).
+- `speed != 1.0` is folded into the estimated `duration_s` (same rule as the PyTorch engine); an explicit `duration` wins.
+- Concurrency: requests for `omnivoice-mlx` go through one batching broker. A single
+  worker thread owns every model call; it drains whatever is already waiting (up to the
+  batch cap) and runs it as one `generate_batch` pass. There is no timer or collection
+  window, so a request that arrives while the worker is idle starts at once.
+- Queue and batch settings (environment variables):
+  - `OMNIVOICE_MLX_MAX_QUEUE` (default 32): the most requests that may wait. Only a full
+    queue is refused.
+  - `OMNIVOICE_MLX_MAX_BATCH` (default 8): the most clips run in one batch.
+- Unload: queued items reload the model lazily if the engine was unloaded while they waited.
+- Request timeout: the per-request generation timeout counts the time spent in the queue.
+- Ignored options: `postprocess_output` and `denoise` are accepted but ignored (mlx-audio has
+  no equivalent). The PyTorch engine applies both, so clip edges and leading/trailing
+  silence can differ between the two runners.
+
+## Queue full: HTTP 429
+
+`omnivoice-mlx` requests are not subject to the GPU admission 429 that the PyTorch
+`omnivoice` engine keeps. The only refusal is a full broker queue
+(`OMNIVOICE_MLX_MAX_QUEUE`): the route answers `429` with a `Retry-After` header
+(seconds, estimated from the current backlog). Retry the identical request after that delay.
+Background jobs (dub, batch, audiobook) have no HTTP caller to retry; a full queue fails
+that item with the same message, so rerun it once the queue drains.
+
+## Runner setting (PyTorch by default)
+
+The engine id `omnivoice` is served by PyTorch unless you opt in to MLX.
+
+- Setting: `omnivoice_runner` = `pytorch` (default) or `mlx`; the environment variable
+  `OMNIVOICE_RUNNER` overrides it. Unknown values mean `pytorch`.
+- API: `GET /engines/omnivoice/runner` reports the choice and whether MLX is usable;
+  `POST /engines/omnivoice/runner` (admin) changes it.
+- With `mlx`, `omnivoice` is served by `omnivoice-mlx` when that engine is available; if not,
+  it falls back to PyTorch with one warning.
+- With `pytorch`, `omnivoice` never reaches the broker and keeps its admission 429.
+  Requesting `omnivoice-mlx` explicitly always uses the broker, whatever the setting.
+- Switching back to `pytorch` frees the MLX engine and stops its queue.
